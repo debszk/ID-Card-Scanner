@@ -1,0 +1,6 @@
+opencv-python-headless>=4.8,<5
+numpy>=1.24,<3
+pytesseract>=0.3.10,<0.4
+Pillow>=10
+streamlit>=1.30,<2
+docxtpl>=0.16,<1

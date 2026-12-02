@@ -567,10 +567,7 @@ def locate_fields(lines):
 
 
 # preprocess an individual roi
-def preprocess_roi(
-    image,
-    method='gray'
-):
+def preprocess_roi(image, method='gray'):
 
     if image is None or image.size == 0:
         return None
@@ -586,7 +583,17 @@ def preprocess_roi(
 
         gray = image.copy()
 
-    # enlarge small characters
+    # improve local contrast
+    if method == 'clahe':
+
+        clahe = cv2.createCLAHE(
+            clipLimit=2.0,
+            tileGridSize=(8, 8)
+        )
+
+        gray = clahe.apply(gray)
+
+    # enlarge the characters
     gray = cv2.resize(
         gray,
         None,
@@ -595,6 +602,7 @@ def preprocess_roi(
         interpolation=cv2.INTER_CUBIC
     )
 
+    # otsu thresholding
     if method == 'otsu':
 
         gray = cv2.GaussianBlur(
@@ -610,24 +618,35 @@ def preprocess_roi(
             cv2.THRESH_BINARY + cv2.THRESH_OTSU
         )[1]
 
+    # adaptive thresholding
+    elif method == 'adaptive':
+
+        gray = cv2.adaptiveThreshold(
+            gray,
+            255,
+            cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+            cv2.THRESH_BINARY,
+            51,
+            7
+        )
+
     # keep a light background
     if cv2.mean(gray)[0] < 100:
 
         gray = cv2.bitwise_not(gray)
 
-    # add a white border
+    # add space around the text
     gray = cv2.copyMakeBorder(
         gray,
-        15,
-        15,
-        15,
-        15,
+        20,
+        20,
+        20,
+        20,
         cv2.BORDER_CONSTANT,
         value=255
     )
 
     return gray
-
 
 # read text from an individual roi
 def extract_text(
@@ -854,24 +873,24 @@ def read_candidates(
     key,
     cleaner,
     psm=7,
-    whitelist=None
+    whitelist=None,
+    debug=None
 ):
 
     candidates = []
 
-    for variant, method in [
+    methods = [
         ('normalized', 'gray'),
         ('color', 'otsu'),
         ('clean', 'gray')
-    ]:
+    ]
 
-        roi = variants.get(
-            variant,
-            {}
-        ).get(key)
+    def read_variant(variant, method):
+
+        roi = variants.get(variant, {}).get(key)
 
         if roi is None:
-            continue
+            return
 
         raw = extract_text(
             roi,
@@ -882,23 +901,47 @@ def read_candidates(
 
         value = cleaner(raw)
 
-        if value:
+        # save the debugging results
+        if debug is not None:
 
+            debug.append({
+                'Field': key,
+                'Variant': variant,
+                'Method': method,
+                'Raw OCR': raw,
+                'Cleaned OCR': str(value) if value else '',
+                'Accepted': bool(value)
+            })
+
+        if value:
             candidates.append(value)
+
+    for variant, method in methods:
+
+        read_variant(variant, method)
+
+    if len(candidates) < 2 or len(set(candidates)) > 1:
+
+        extra_methods = [
+            ('color', 'gray'),
+            ('color', 'clahe'),
+            ('color', 'adaptive'),
+            ('binary', 'gray')
+        ]
+
+        for variant, method in extra_methods:
+
+            read_variant(variant, method)
 
     return candidates
 
-
-# select the most frequent valid reading
+# select the most frequent reading
 def select_candidate(candidates):
 
     if not candidates:
         return ''
 
-    return Counter(
-        candidates
-    ).most_common(1)[0][0]
-
+    return Counter(candidates).most_common(1)[0][0]
 
 # read both mrz lines using multiple methods
 def extract_mrz(variants):
@@ -967,6 +1010,7 @@ def process_ocr(image, pipeline=None):
     warnings = []
     sources = {}
     candidates = {}
+    debug = []
 
     # use the existing preprocessing results
     if pipeline is not None:
@@ -1037,7 +1081,8 @@ def process_ocr(image, pipeline=None):
             key,
             cleaner,
             psm,
-            whitelist
+            whitelist,
+            debug=debug
         )
 
         candidates[key] = readings
@@ -1296,6 +1341,7 @@ def process_ocr(image, pipeline=None):
         'individual_ocr': individual_ocr,
         'dynamic_data': dynamic_data,
         'candidates': candidates,
+        'debug': debug,
         'sources': sources,
         'cnp_valid': cnp_valid,
         'mrz_data': mrz,

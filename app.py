@@ -144,6 +144,11 @@ rotate = st.checkbox(
     key=f'rotate_{epoch}'
 )
 
+already_cropped = st.checkbox(
+    'Image is already cropped',
+    key=f'cropped_{epoch}'
+)
+
 
 # identify the uploaded image
 image_id = None
@@ -154,7 +159,8 @@ if uploaded_image:
         hashlib.sha256(
             uploaded_image.getvalue()
         ).hexdigest(),
-        rotate
+        rotate,
+        already_cropped
     )
 
 
@@ -219,7 +225,8 @@ if uploaded_image and st.button(
             # apply the image processing pipeline
             pipeline = process_card(
                 uploaded_image.getvalue(),
-                rotate_180=rotate
+                rotate_180=rotate,
+                already_cropped=already_cropped
             )
 
             image = pipeline['stages']['warped']
@@ -448,6 +455,30 @@ if pipeline and result:
         'prove document authenticity.'
     )
 
+
+        # display the raw ocr results
+    with st.expander('OCR Debugging', expanded=True):
+
+        debug_rows = result.get('debug', [])
+
+        if debug_rows:
+
+            st.write(
+                f'OCR attempts: {len(debug_rows)}'
+            )
+
+            st.dataframe(
+                debug_rows,
+                use_container_width=True
+            )
+
+        else:
+
+            st.warning(
+                'No debug results. Extract the information again.'
+            )
+
+            
     # allow the user to correct every value
     st.subheader(
         'Review extracted information'

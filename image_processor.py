@@ -1,30 +1,18 @@
-
 """
 IDVision - Image Processing Module
----------------------------------
-Document scanner for romanian passport
+
+Document scanner for classic Romanian identity cards.
 
 Pipeline:
 1. Image loading and resizing
-2. Grayscale + Gaussian Blur + Canny
-3. Document contour detection
-4. Perspective transformation
-5. Shadow removal and OCR enhancement
-6. ROI segmentation
-7. Haar Cascade face detection
-
-Input:
-    - file path
-    - bytes (for example Streamlit UploadedFile.getvalue())
-    - OpenCV BGR image
-
-Output:
-    Dictionary cu:
-    - success / error
-    - stages: all intermediate images
-    - rois: the cropped zones
-    - face: photo detected
-    - roi_overlay: images for visualizing the ROIs
+2. Grayscale conversion
+3. Gaussian Blur
+4. Canny Edge Detection
+5. Document contour detection
+6. Perspective transformation
+7. Shadow removal and OCR enhancement
+8. ROI segmentation
+9. Haar Cascade face detection
 """
 
 from pathlib import Path
@@ -33,74 +21,53 @@ import cv2
 import numpy as np
 
 
-# ---------------------------------------------------------
-# CONSTANTS
-# ---------------------------------------------------------
-
-# Dimensiunea finala ceruta pentru documentul indreptat.
+# document dimensions
 WARP_WIDTH = 1000
 WARP_HEIGHT = 700
 
-# Dimensiunea maxima a imaginii pentru detectarea conturului.
-# Redimensionarea reduce timpul de procesare pentru fotografii mari.
 MAX_IMAGE_SIZE = 1600
 
 
-# ---------------------------------------------------------
-# ROI CONFIGURATION
-# ---------------------------------------------------------
-# Coordonate initiale pentru buletinul romanesc vechi.
-# Format: (x1, y1, x2, y2)
-#
-# IMPORTANT:
-# Aceste coordonate trebuie ajustate dupa testarea pe imagini.
-# Nu sunt garantate pentru toate versiunile buletinului.
-
-ROI_BOXES = {  # (margine dreapta, margine sus, margine stanga, margine jos)
+# default regions of interest
+# format: (x1, y1, x2, y2)
+ROI_BOXES = {
     "cnp": (300, 130, 590, 165),
     "nume": (300, 195, 540, 225),
     "prenume": (300, 248, 650, 280),
-    "adresa": (300, 400, 750, 440), 
-    "mrz": (10, 540, 990, 695),
+    "adresa": (300, 400, 750, 440),
+    "mrz": (10, 540, 990, 695)
 }
 
 
-# ---------------------------------------------------------
-# IMAGE LOADING
-# ---------------------------------------------------------
-
+# load an image from a path, bytes or numpy array
 def load_image(source):
-    """
-    Incarca o imagine din:
-    - path
-    - bytes
-    - numpy.ndarray BGR
-
-    Returneaza imagine OpenCV BGR, uint8.
-    """
 
     if isinstance(source, np.ndarray):
+
         image = source.copy()
 
-        # Daca imaginea este grayscale, o convertim in BGR.
         if image.ndim == 2:
+
             image = cv2.cvtColor(
                 image,
                 cv2.COLOR_GRAY2BGR
             )
 
-        # Daca imaginea are canal alpha, eliminam alpha.
         elif image.ndim == 3 and image.shape[2] == 4:
+
             image = cv2.cvtColor(
                 image,
                 cv2.COLOR_BGRA2BGR
             )
 
     else:
-        # Citire din path sau din bytes.
+
         if isinstance(source, (str, Path)):
+
             data = Path(source).read_bytes()
+
         else:
+
             data = source
 
         image_array = np.frombuffer(
@@ -113,35 +80,30 @@ def load_image(source):
             cv2.IMREAD_COLOR
         )
 
-    if image is None:
+    if image is None or image.size == 0:
+
         raise ValueError(
-            "Imaginea nu a putut fi incarcata."
+            "Could not load the image."
         )
 
     if image.dtype != np.uint8:
+
         raise ValueError(
-            "Imaginea trebuie sa aiba tipul uint8."
+            "The image must have uint8 data type."
         )
 
     return image
 
 
-# ---------------------------------------------------------
-# IMAGE RESIZING
-# ---------------------------------------------------------
-
+# resize the image while preserving its aspect ratio
 def resize_image(image, max_size=MAX_IMAGE_SIZE):
-    """
-    Redimensioneaza imaginea pastrand aspect ratio.
-
-    Nu mareste imaginile mici.
-    """
 
     height, width = image.shape[:2]
 
     largest_dimension = max(height, width)
 
     if largest_dimension <= max_size:
+
         return image.copy()
 
     scale = max_size / largest_dimension
@@ -158,17 +120,8 @@ def resize_image(image, max_size=MAX_IMAGE_SIZE):
     return resized
 
 
-# ---------------------------------------------------------
-# CORNER ORDERING
-# ---------------------------------------------------------
-
+# order the four document corners
 def order_points(points):
-    """
-    Ordoneaza cele 4 puncte:
-    top-left, top-right, bottom-right, bottom-left.
-
-    Metoda foloseste suma si diferenta coordonatelor.
-    """
 
     points = np.asarray(
         points,
@@ -180,17 +133,13 @@ def order_points(points):
         dtype=np.float32
     )
 
-    # Suma x + y:
-    # minim -> top-left
-    # maxim -> bottom-right
+    # top left and bottom right
     sums = points.sum(axis=1)
 
     ordered[0] = points[np.argmin(sums)]
     ordered[2] = points[np.argmax(sums)]
 
-    # Diferenta y - x:
-    # minim -> top-right
-    # maxim -> bottom-left
+    # top right and bottom left
     differences = points[:, 1] - points[:, 0]
 
     ordered[1] = points[np.argmin(differences)]
@@ -199,21 +148,8 @@ def order_points(points):
     return ordered
 
 
-# ---------------------------------------------------------
-# DOCUMENT CONTOUR DETECTION
-# ---------------------------------------------------------
-
+# detect the document contour
 def find_document_contour(edges):
-    """
-    Cauta cel mai mare contur convex cu 4 puncte.
-
-    Returneaza:
-        points: cele 4 colturi
-        contour: conturul original
-
-    Daca nu gaseste documentul:
-        return None, None
-    """
 
     contours, _ = cv2.findContours(
         edges.copy(),
@@ -221,17 +157,17 @@ def find_document_contour(edges):
         cv2.CHAIN_APPROX_SIMPLE
     )
 
-    # Sortam contururile descrescator dupa suprafata.
+    # sort the contours by area
     contours = sorted(
         contours,
         key=cv2.contourArea,
         reverse=True
     )
 
-    image_area = edges.shape[0] * edges.shape[1]
+    image_area = (
+        edges.shape[0] * edges.shape[1]
+    )
 
-    # Documentul trebuie sa ocupe cel putin 12% din imagine.
-    # Pragul elimina contururile mici, de exemplu text sau obiecte.
     min_area = 0.12 * image_area
 
     for contour in contours:
@@ -239,6 +175,7 @@ def find_document_contour(edges):
         area = cv2.contourArea(contour)
 
         if area < min_area:
+
             break
 
         perimeter = cv2.arcLength(
@@ -246,9 +183,6 @@ def find_document_contour(edges):
             True
         )
 
-        # 0.02 reprezinta aproximativ 2% din perimetru.
-        # Valoarea permite simplificarea conturului fara
-        # pierderea formei generale a documentului.
         epsilon = 0.02 * perimeter
 
         approx = cv2.approxPolyDP(
@@ -257,10 +191,9 @@ def find_document_contour(edges):
             True
         )
 
-        # Documentul trebuie sa aiba 4 colturi.
+        # look for a convex quadrilateral
         if len(approx) == 4:
 
-            # Verificam daca poligonul este convex.
             if cv2.isContourConvex(approx):
 
                 points = order_points(
@@ -272,38 +205,27 @@ def find_document_contour(edges):
     return None, None
 
 
-# ---------------------------------------------------------
-# PERSPECTIVE TRANSFORMATION
-# ---------------------------------------------------------
-
+# correct the perspective of the document
 def warp_document(image, points):
-    """
-    Aplica Perspective Transform pentru a indrepta documentul.
-
-    Output:
-        Imagine BGR de 1000 x 700 pixeli.
-    """
 
     points = order_points(points)
 
-    # Punctele destinatie reprezinta un dreptunghi perfect.
     destination_points = np.array(
         [
             [0, 0],
             [WARP_WIDTH - 1, 0],
             [WARP_WIDTH - 1, WARP_HEIGHT - 1],
-            [0, WARP_HEIGHT - 1],
+            [0, WARP_HEIGHT - 1]
         ],
         dtype=np.float32
     )
 
-    # Calculam matricea de transformare perspectiva.
+    # calculate the perspective transformation matrix
     matrix = cv2.getPerspectiveTransform(
         points,
         destination_points
     )
 
-    # Aplicam transformarea.
     warped = cv2.warpPerspective(
         image,
         matrix,
@@ -316,55 +238,35 @@ def warp_document(image, points):
     return warped
 
 
-# ---------------------------------------------------------
-# SHADOW REMOVAL
-# ---------------------------------------------------------
-
+# reduce shadows and uneven illumination
 def remove_shadows(gray):
-    """
-    Reduce umbrele si iluminarea neuniforma.
 
-    Metoda:
-    1. MORPH_CLOSE estimeaza fundalul local.
-    2. GaussianBlur netezeste estimarea fundalului.
-    3. cv2.divide normalizeaza intensitatea.
-
-    Input:
-        grayscale image
-
-    Output:
-        normalized image, background image
-    """
-
-    # Kernel mare pentru estimarea variatiilor lente
-    # de iluminare. 31x31 este un punct de pornire.
-    # Poate fi marit pentru umbre mai largi.
     kernel = cv2.getStructuringElement(
         cv2.MORPH_RECT,
         (31, 31)
     )
 
+    # estimate the background
     background = cv2.morphologyEx(
         gray,
         cv2.MORPH_CLOSE,
         kernel
     )
 
-    # GaussianBlur cu sigma=0 calculeaza automat sigma
-    # in functie de dimensiunea kernelului.
+    # smooth the estimated background
     background = cv2.GaussianBlur(
         background,
         (31, 31),
         0
     )
 
-    # Evitam impartirea la zero.
+    # avoid division by zero
     background = np.maximum(
         background,
         1
     ).astype(np.uint8)
 
-    # Normalizeaza imaginea folosind fundalul estimat.
+    # normalize the image intensity
     normalized = cv2.divide(
         gray,
         background,
@@ -374,34 +276,21 @@ def remove_shadows(gray):
     return normalized, background
 
 
-# ---------------------------------------------------------
-# OCR IMAGE ENHANCEMENT
-# ---------------------------------------------------------
-
+# prepare the corrected image for ocr
 def enhance_for_ocr(warped):
-    """
-    Pregateste imaginea indreptata pentru OCR.
 
-    Returneaza toate imaginile intermediare.
-    """
-
-    # BGR -> Grayscale.
+    # convert the image to grayscale
     gray = cv2.cvtColor(
         warped,
         cv2.COLOR_BGR2GRAY
     )
 
-    # Reducem umbrele si iluminarea neuniforma.
+    # remove shadows
     normalized, background = remove_shadows(
         gray
     )
 
-    # Adaptive Threshold:
-    # blockSize=31: dimensiunea vecinatatii locale.
-    # C=11: valoare scazuta din media locala.
-    #
-    # GAUSSIAN_C foloseste o medie ponderata gaussian.
-    # Este utila cand iluminarea variaza intre regiuni.
+    # apply adaptive thresholding
     binary = cv2.adaptiveThreshold(
         normalized,
         255,
@@ -411,11 +300,7 @@ def enhance_for_ocr(warped):
         11
     )
 
-    # Morphological Opening:
-    # elimina zgomotul mic, izolat.
-    #
-    # Kernel 2x2 este relativ conservator si reduce
-    # riscul de a distruge caracterele subtiri.
+    # apply a morphological operation
     morph_kernel = cv2.getStructuringElement(
         cv2.MORPH_RECT,
         (2, 2)
@@ -436,32 +321,24 @@ def enhance_for_ocr(warped):
     }
 
 
-# ---------------------------------------------------------
-# ROI EXTRACTION
-# ---------------------------------------------------------
-
+# extract the regions of interest
 def crop_rois(image, boxes=None):
-    """
-    Decupeaza zonele fixe ale buletinului.
-
-    Returneaza:
-        rois: dictionar cu imaginile decupate
-        overlay: imagine color cu dreptunghiurile ROI
-    """
 
     if boxes is None:
+
         boxes = ROI_BOXES
 
     height, width = image.shape[:2]
 
     overlay = image.copy()
+
     rois = {}
 
     for name, coordinates in boxes.items():
 
         x1, y1, x2, y2 = coordinates
 
-        # Limitam coordonatele la dimensiunea imaginii.
+        # keep the coordinates inside the image
         x1 = max(0, min(x1, width))
         x2 = max(0, min(x2, width))
 
@@ -469,15 +346,20 @@ def crop_rois(image, boxes=None):
         y2 = max(0, min(y2, height))
 
         if x2 <= x1 or y2 <= y1:
+
             rois[name] = None
+
             continue
 
-        # Decuparea zonei.
-        roi = image[y1:y2, x1:x2].copy()
+        # crop the selected region
+        roi = image[
+            y1:y2,
+            x1:x2
+        ].copy()
 
         rois[name] = roi
 
-        # Dreptunghi pentru debug.
+        # draw the region for visualization
         cv2.rectangle(
             overlay,
             (x1, y1),
@@ -486,7 +368,6 @@ def crop_rois(image, boxes=None):
             2
         )
 
-        # Eticheta ROI.
         cv2.putText(
             overlay,
             name,
@@ -500,21 +381,8 @@ def crop_rois(image, boxes=None):
     return rois, overlay
 
 
-# ---------------------------------------------------------
-# HAAR CASCADE FACE DETECTION
-# ---------------------------------------------------------
-
+# detect the portrait using haar cascade
 def detect_face(warped):
-    """
-    Detecteaza fata titularului folosind Haar Cascade.
-
-    Cauta in partea stanga a buletinului pentru a reduce
-    detectiile false asupra fotografiei fantoma sau textului.
-
-    Returneaza:
-        face_crop
-        face_box
-    """
 
     gray = cv2.cvtColor(
         warped,
@@ -523,8 +391,7 @@ def detect_face(warped):
 
     height, width = gray.shape[:2]
 
-    # Cautam in aproximativ 40% din partea stanga.
-    # Aceasta presupunere este specifica layout-ului vechi.
+    # search in the left part of the id card
     search_width = int(width * 0.40)
 
     search_region = gray[
@@ -532,8 +399,7 @@ def detect_face(warped):
         0:search_width
     ]
 
-    # EqualizeHist imbunatateste contrastul local
-    # inainte de detectia Haar.
+    # improve the contrast
     equalized = cv2.equalizeHist(
         search_region
     )
@@ -548,18 +414,12 @@ def detect_face(warped):
     )
 
     if face_cascade.empty():
+
         raise RuntimeError(
-            "Haar Cascade XML nu a putut fi incarcat."
+            "Could not load the Haar Cascade classifier."
         )
 
-    # scaleFactor=1.1:
-    # fiecare pas mareste fereastra de cautare cu 10%.
-    #
-    # minNeighbors=5:
-    # mai multe detectii apropiate trebuie sa confirme fata.
-    #
-    # minSize=(45,45):
-    # ignoram detectiile foarte mici.
+    # detect the faces
     faces = face_cascade.detectMultiScale(
         equalized,
         scaleFactor=1.1,
@@ -568,24 +428,31 @@ def detect_face(warped):
     )
 
     if len(faces) == 0:
+
         return None, None
 
-    # Alegem fata cu suprafata cea mai mare.
+    # select the largest detected face
     x, y, w, h = max(
         faces,
         key=lambda box: box[2] * box[3]
     )
 
-    # Adaugam margine pentru a include o parte
-    # din zona din jurul fetei.
+    # add extra space around the face
     margin_x = int(w * 0.20)
     margin_y = int(h * 0.30)
 
     x1 = max(0, x - margin_x)
     y1 = max(0, y - margin_y)
 
-    x2 = min(search_width, x + w + margin_x)
-    y2 = min(height, y + h + margin_y)
+    x2 = min(
+        search_width,
+        x + w + margin_x
+    )
+
+    y2 = min(
+        height,
+        y + h + margin_y
+    )
 
     face_crop = warped[
         y1:y2,
@@ -602,30 +469,13 @@ def detect_face(warped):
     return face_crop, face_box
 
 
-# ---------------------------------------------------------
-# MAIN PIPELINE
-# ---------------------------------------------------------
-
-def process_image(source, rotate_180=False, roi_boxes=None):
-    """
-    Functia principala a modulului.
-
-    Parameters
-    ----------
-    source:
-        path, bytes sau imagine OpenCV BGR.
-
-    rotate_180:
-        True daca documentul este fotografiat invers.
-
-    roi_boxes:
-        dictionar optional pentru modificarea ROI-urilor.
-
-    Returns
-    -------
-    result:
-        dictionar cu toate imaginile si rezultatele.
-    """
+# main image processing pipeline
+def process_image(
+    source,
+    rotate_180=False,
+    roi_boxes=None,
+    already_cropped=False
+):
 
     result = {
         "success": False,
@@ -634,33 +484,23 @@ def process_image(source, rotate_180=False, roi_boxes=None):
         "rois": {},
         "face": None,
         "face_box": None,
-        "roi_overlay": None
+        "roi_overlay": None,
+        "document_mode": None
     }
 
     try:
 
-        # ---------------------------------------------
-        # 1. LOAD IMAGE
-        # ---------------------------------------------
-
+        # 1. load image
         original = load_image(source)
 
         result["stages"]["original"] = original
 
-        # ---------------------------------------------
-        # 2. RESIZE
-        # ---------------------------------------------
-
-        resized = resize_image(
-            original
-        )
+        # 2. resize image
+        resized = resize_image(original)
 
         result["stages"]["resized"] = resized
 
-        # ---------------------------------------------
-        # 3. GRAYSCALE
-        # ---------------------------------------------
-
+        # 3. grayscale conversion
         gray = cv2.cvtColor(
             resized,
             cv2.COLOR_BGR2GRAY
@@ -668,13 +508,7 @@ def process_image(source, rotate_180=False, roi_boxes=None):
 
         result["stages"]["gray"] = gray
 
-        # ---------------------------------------------
-        # 4. GAUSSIAN BLUR
-        # ---------------------------------------------
-
-        # Kernel 5x5 reduce zgomotul de imagine.
-        # Este suficient de mic pentru a pastra marginile
-        # principale ale documentului.
+        # 4. gaussian blur
         blurred = cv2.GaussianBlur(
             gray,
             (5, 5),
@@ -683,16 +517,7 @@ def process_image(source, rotate_180=False, roi_boxes=None):
 
         result["stages"]["blurred"] = blurred
 
-        # ---------------------------------------------
-        # 5. CANNY EDGE DETECTION
-        # ---------------------------------------------
-
-        # Praguri initiale:
-        # 50 = prag inferior
-        # 150 = prag superior
-        #
-        # Canny foloseste aceste praguri pentru a clasifica
-        # marginile puternice si slabe.
+        # 5. canny edge detection
         canny = cv2.Canny(
             blurred,
             50,
@@ -701,15 +526,7 @@ def process_image(source, rotate_180=False, roi_boxes=None):
 
         result["stages"]["canny"] = canny
 
-        # ---------------------------------------------
-        # 6. CONNECT EDGES
-        # ---------------------------------------------
-
-        # MORPH_CLOSE poate conecta mici intreruperi
-        # ale marginilor documentului.
-        #
-        # Kernel 5x5 este folosit doar pentru detectarea
-        # conturului, nu pentru OCR.
+        # 6. connect the edges
         close_kernel = cv2.getStructuringElement(
             cv2.MORPH_RECT,
             (5, 5)
@@ -721,91 +538,93 @@ def process_image(source, rotate_180=False, roi_boxes=None):
             close_kernel
         )
 
-        result["stages"]["connected_edges"] = (
-            connected_edges
-        )
+        result["stages"]["connected_edges"] = connected_edges
 
-        # ---------------------------------------------
-        # 7. FIND DOCUMENT CONTOUR
-        # ---------------------------------------------
-
-        points, contour = find_document_contour(
-            connected_edges
-        )
-
+        # 7. document detection
         contour_image = resized.copy()
 
-        if points is None:
+        if already_cropped:
 
-            result["error"] = (
-                "Buletinul nu a fost detectat. "
-                "Incearca o fotografie cu margini clare, "
-                "fundal contrastant si fara perspectiva extrema."
+            # use the entire image if the card is already cropped
+            warped = cv2.resize(
+                original,
+                (WARP_WIDTH, WARP_HEIGHT),
+                interpolation=cv2.INTER_CUBIC
             )
 
-            result["stages"]["contour"] = contour_image
+            result["document_mode"] = "already_cropped"
 
-            return result
+        else:
 
-        # Desenam conturul detectat.
-        cv2.polylines(
-            contour_image,
-            [points.astype(np.int32)],
-            True,
-            (0, 255, 0),
-            3
-        )
+            # find the document contour
+            points, contour = find_document_contour(
+                connected_edges
+            )
 
-        # Desenam si cele patru colturi.
-        for point in points:
+            if points is None:
 
-            x, y = point.astype(int)
+                result["error"] = (
+                    "Document not detected. "
+                    "If the image is already cropped, "
+                    "enable the already cropped option."
+                )
 
-            cv2.circle(
+                result["stages"]["contour"] = contour_image
+
+                return result
+
+            # draw the document contour
+            cv2.polylines(
                 contour_image,
-                (x, y),
-                8,
-                (0, 0, 255),
-                -1
+                [points.astype(np.int32)],
+                True,
+                (0, 255, 0),
+                3
             )
 
-        result["stages"]["contour"] = (
-            contour_image
-        )
+            # draw the four corners
+            for point in points:
 
-        # ---------------------------------------------
-        # 8. SCALE CORNERS TO ORIGINAL IMAGE
-        # ---------------------------------------------
+                x, y = point.astype(int)
 
-        # Conturul a fost detectat pe imaginea redimensionata.
-        # Transformam coordonatele colturilor inapoi
-        # la dimensiunea imaginii originale.
-        original_height, original_width = (
-            original.shape[:2]
-        )
+                cv2.circle(
+                    contour_image,
+                    (x, y),
+                    8,
+                    (0, 0, 255),
+                    -1
+                )
 
-        resized_height, resized_width = (
-            resized.shape[:2]
-        )
+            # 8. scale the corners to the original image
+            original_height, original_width = (
+                original.shape[:2]
+            )
 
-        scale_x = original_width / resized_width
-        scale_y = original_height / resized_height
+            resized_height, resized_width = (
+                resized.shape[:2]
+            )
 
-        original_points = points * np.array(
-            [scale_x, scale_y],
-            dtype=np.float32
-        )
+            scale_x = original_width / resized_width
+            scale_y = original_height / resized_height
 
-        # ---------------------------------------------
-        # 9. PERSPECTIVE TRANSFORM
-        # ---------------------------------------------
+            original_points = points * np.array(
+                [scale_x, scale_y],
+                dtype=np.float32
+            )
 
-        warped = warp_document(
-            original,
-            original_points
-        )
+            # 9. perspective transformation
+            warped = warp_document(
+                original,
+                original_points
+            )
 
+            result["document_mode"] = "perspective_corrected"
+
+        result["stages"]["contour"] = contour_image
+
+        # rotate the document if needed
         if rotate_180:
+
             warped = cv2.rotate(
                 warped,
                 cv2.ROTATE_180
@@ -813,10 +632,7 @@ def process_image(source, rotate_180=False, roi_boxes=None):
 
         result["stages"]["warped"] = warped
 
-        # ---------------------------------------------
-        # 10. OCR ENHANCEMENT
-        # ---------------------------------------------
-
+        # 10. image enhancement
         enhanced = enhance_for_ocr(
             warped
         )
@@ -825,32 +641,23 @@ def process_image(source, rotate_180=False, roi_boxes=None):
             enhanced
         )
 
-        # ---------------------------------------------
-        # 11. ROI EXTRACTION
-        # ---------------------------------------------
-
-        # ROI-urile sunt decupate din imaginea binarizata,
-        # imaginea normalizata si imaginea color.
-        #
-        # Pentru OCR este recomandata imaginea "clean"
-        # sau "binary". Pentru debug se pot compara toate.
+        # 11. extract the regions of interest
         roi_images = {}
 
-        for image_name in (
+        for image_name in [
             "binary",
             "normalized",
             "clean"
-        ):
+        ]:
 
-            rois, overlay = crop_rois(
+            rois, _ = crop_rois(
                 enhanced[image_name],
                 roi_boxes
             )
 
             roi_images[image_name] = rois
 
-        # ROI-urile color sunt utile pentru verificarea
-        # coordonatelor si pentru documentul final.
+        # extract the color regions
         color_rois, roi_overlay = crop_rois(
             warped,
             roi_boxes
@@ -865,22 +672,17 @@ def process_image(source, rotate_180=False, roi_boxes=None):
 
         result["roi_overlay"] = roi_overlay
 
-        result["stages"]["roi_overlay"] = (
-            roi_overlay
-        )
+        result["stages"]["roi_overlay"] = roi_overlay
 
-        # ---------------------------------------------
-        # 12. HAAR CASCADE FACE DETECTION
-        # ---------------------------------------------
-
+        # 12. haar cascade face detection
         face_crop, face_box = detect_face(
             warped
         )
 
         result["face"] = face_crop
+
         result["face_box"] = face_box
 
-        # Imagine color cu dreptunghiul fetei.
         face_overlay = warped.copy()
 
         if face_box is not None:
@@ -895,14 +697,9 @@ def process_image(source, rotate_180=False, roi_boxes=None):
                 3
             )
 
-        result["stages"]["face_detection"] = (
-            face_overlay
-        )
+        result["stages"]["face_detection"] = face_overlay
 
-        # ---------------------------------------------
-        # 13. SUCCESS
-        # ---------------------------------------------
-
+        # 13. return all the results
         result["success"] = True
 
         return result

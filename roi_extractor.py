@@ -26,24 +26,24 @@ CARD_HEIGHT = 700
 
 # coordinates on the perspective corrected card
 ROI_BOXES = {
-    'cnp': (335, 125, 610, 168),
+    'cnp': (335, 130, 620, 173),
 
-    'last_name': (305, 190, 680, 228),
-    'first_name': (305, 241, 720, 280),
+    'last_name': (300, 190, 680, 235),
+    'first_name': (300, 241, 720, 287),
 
-    'series': (590, 104, 650, 145),
-    'number': (678, 104, 825, 145),
+    'series': (575, 104, 650, 150),
+    'number': (660, 104, 835, 153),
 
-    'series_number': (580, 104, 840, 145),
+    'series_number': (570, 104, 845, 155),
 
-    'address': (305, 395, 985, 480),
+    'address': (300, 390, 975, 475),
 
-    'issued_by': (305, 490, 695, 535),
+    'issued_by': (300, 480, 675, 535),
 
-    'issue_date': (700, 482, 842, 525),
-    'expiry_date': (840, 482, 1000, 525),
+    'issue_date': (680, 480, 845, 535),
+    'expiry_date': (815, 480, 1000, 535),
 
-    'validity_dates': (690, 480, 1000, 530),
+    'validity_dates': (675, 480, 1000, 535),
 
     'mrz': (10, 535, 990, 695)
 }
@@ -56,6 +56,7 @@ if not exe:
     exe = shutil.which('tesseract')
 
 if not exe:
+
     windows_path = Path(
         r'C:\Program Files\Tesseract-OCR\tesseract.exe'
     )
@@ -114,12 +115,17 @@ def load_image(source):
 
 
 # apply the image processing pipeline
-def process_card(source, rotate_180=False):
+def process_card(
+    source,
+    rotate_180=False,
+    already_cropped=False
+):
 
     result = process_image(
         source,
         rotate_180=rotate_180,
-        roi_boxes=ROI_BOXES
+        roi_boxes=ROI_BOXES,
+        already_cropped=already_cropped
     )
 
     if not result['success']:
@@ -199,6 +205,7 @@ def detect_text_regions(image, method='clahe'):
 
         gray = image.copy()
 
+    # improve local contrast
     if method == 'clahe':
 
         clahe = cv2.createCLAHE(
@@ -208,6 +215,7 @@ def detect_text_regions(image, method='clahe'):
 
         gray = clahe.apply(gray)
 
+    # apply otsu thresholding
     elif method == 'otsu':
 
         gray = cv2.GaussianBlur(
@@ -432,7 +440,17 @@ def visualize_text_regions(image, regions=None):
 # test the segmentation
 if __name__ == '__main__':
 
+    import argparse
     import matplotlib.pyplot as plt
+
+    parser = argparse.ArgumentParser()
+
+    parser.add_argument(
+        '--cropped',
+        action='store_true'
+    )
+
+    args = parser.parse_args()
 
     for path in sorted(
         Path('images').glob('*')
@@ -447,7 +465,10 @@ if __name__ == '__main__':
 
         try:
 
-            result = process_card(str(path))
+            result = process_card(
+                str(path),
+                already_cropped=args.cropped
+            )
 
             image = result['stages']['warped']
 

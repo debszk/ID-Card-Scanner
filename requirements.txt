@@ -1,0 +1,7 @@
+opencv-python>=4.10,<5
+numpy
+matplotlib
+pytesseract
+python-docx
+PyMuPDF>=1.24.2
+streamlit

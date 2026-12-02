@@ -3,9 +3,12 @@ import re
 from datetime import datetime
 from collections import Counter
 from statistics import median
+import pytesseract
+from tesseract_config import OCR_LANG
+
 
 import cv2
-import pytesseract
+
 
 from roi_extractor import (
     get_roi_variants,
@@ -630,7 +633,7 @@ def preprocess_roi(
 def extract_text(
     image,
     psm=7,
-    lang='ron+eng',
+    lang=OCR_LANG,
     whitelist=None,
     method='gray'
 ):
@@ -921,7 +924,7 @@ def extract_mrz(variants):
         raw = extract_text(
             roi,
             psm=6,
-            lang='eng',
+            lang=OCR_LANG,
             whitelist=(
                 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
                 '0123456789<'

@@ -5,6 +5,8 @@ import unicodedata
 
 from pathlib import Path
 from statistics import median
+from tesseract_config import OCR_LANG
+
 
 import cv2
 import numpy as np
@@ -234,7 +236,7 @@ def detect_text_regions(image, method='clahe'):
 
     result = pytesseract.image_to_data(
         scaled,
-        lang='ron+eng',
+        lang=OCR_LANG,
         config='--psm 11',
         output_type=pytesseract.Output.DICT
     )

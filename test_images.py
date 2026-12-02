@@ -4,17 +4,12 @@ from textwrap import fill
 import cv2
 import matplotlib.pyplot as plt
 
-from roi_extractor import (
-    load_image,
-    prepare_image,
-    extract_face
-)
-
+from roi_extractor import process_card
 from ocr_extractor import process_ocr
 
 
 # fields to display
-fields = [
+FIELDS = [
     'last_name',
     'first_name',
     'cnp',
@@ -29,10 +24,50 @@ fields = [
 ]
 
 
-# get all the images
-image_paths = [
+# display an image
+def show_image(ax, image, title):
+
+    ax.set_title(
+        title,
+        fontsize=10
+    )
+
+    ax.axis('off')
+
+    if image is None or image.size == 0:
+
+        ax.text(
+            0.5,
+            0.5,
+            'Not detected',
+            ha='center',
+            va='center',
+            color='firebrick'
+        )
+
+        return
+
+    if image.ndim == 2:
+
+        ax.imshow(
+            image,
+            cmap='gray'
+        )
+
+    else:
+
+        ax.imshow(
+            cv2.cvtColor(
+                image,
+                cv2.COLOR_BGR2RGB
+            )
+        )
+
+
+# get the test images
+paths = [
     path
-    for path in Path('images').iterdir()
+    for path in Path('images').glob('*')
 
     if path.suffix.lower() in [
         '.jpg',
@@ -42,133 +77,95 @@ image_paths = [
 ]
 
 
-# test each image
-for path in sorted(image_paths):
+print(f'Found {len(paths)} images')
+
+
+# test each id card
+for path in sorted(paths):
+
+    print(
+        f'\nProcessing: {path.name}'
+    )
 
     try:
 
-        # load and process the image
-        image = load_image(path)
+        # apply the image processing pipeline
+        pipeline = process_card(
+            str(path)
+        )
 
-        image = prepare_image(image)
+        image = pipeline['stages']['warped']
 
         # extract the information
-        result = process_ocr(image)
+        result = process_ocr(
+            image,
+            pipeline
+        )
 
         data = result['data']
 
-        rois = result['rois'].copy()
-
-        individual = result.get(
-            'individual_ocr',
-            {}
-        )
-
-        # detect the portrait
-        rois['face'] = extract_face(image)
-
-        # use the shared series and number region
-        rois['series'] = rois.get(
-            'series_number'
-        )
-
-        rois['number'] = rois.get(
-            'series_number'
-        )
-
-        # use the shared validity region if needed
-        for key in [
-            'issue_date',
-            'expiry_date'
-        ]:
-
-            if rois.get(key) is None:
-
-                rois[key] = rois.get(
-                    'validity_dates'
-                )
+        rois = result['rois']
 
         # create the figure
         fig, axes = plt.subplots(
-            4,
+            5,
             3,
-            figsize=(19, 13)
-        )
-
-        fig.suptitle(
-            f'ID Card OCR - {path.name}',
-            fontsize=16
+            figsize=(19, 14)
         )
 
         axes = axes.flatten()
 
-        # display the original image
-        axes[0].imshow(
-            cv2.cvtColor(
-                image,
-                cv2.COLOR_BGR2RGB
-            )
+        for ax in axes:
+            ax.axis('off')
+
+        # display the corrected image
+        show_image(
+            axes[0],
+            image,
+            'Perspective corrected image'
         )
 
-        axes[0].set_title(
-            'Original image'
+        # display the fixed roi overlay
+        show_image(
+            axes[1],
+            pipeline['roi_overlay'],
+            'ROI overlay'
         )
 
-        axes[0].axis('off')
+        # display automatic text detection
+        show_image(
+            axes[2],
+            result['text_detection'],
+            'Automatic text detection'
+        )
 
-        # display each individual field
+        # display the individual fields
         for i, key in enumerate(
-            fields,
-            start=1
+            FIELDS,
+            start=3
         ):
 
-            ax = axes[i]
-
-            roi = rois.get(key)
-
-            # display the detected region
-            if roi is not None and roi.size > 0:
-
-                ax.imshow(
-                    cv2.cvtColor(
-                        roi,
-                        cv2.COLOR_BGR2RGB
-                    )
-                )
-
-            else:
-
-                # display the missing regions
-                ax.text(
-                    0.5,
-                    0.5,
-                    'Not detected',
-                    ha='center',
-                    va='center',
-                    color='firebrick',
-                    fontsize=12
-                )
-
-            # display the field name
             title = key
 
-            # display the extracted value
             if key in data:
 
+                value = (
+                    data[key]
+                    or 'Missing'
+                )
+
                 title += '\n' + fill(
-                    data[key] or 'missing',
+                    value,
                     width=45
                 )
 
-            # display the individual ocr result
-            if key in individual:
-
-                title += '\nROI OCR: ' + fill(
-                    individual[key] or 'missing',
-                    width=45
+                source = result['sources'].get(
+                    key,
+                    'not detected'
                 )
 
-            # display the cnp validation
+                title += '\n' + source
+
             if key == 'cnp':
 
                 title += (
@@ -176,59 +173,83 @@ for path in sorted(image_paths):
                     + str(result['cnp_valid'])
                 )
 
-            # indicate the shared regions
-            if key in [
-                'series',
-                'number'
-            ]:
-
-                title += '\n(shared ROI)'
-
-            # display the mrz validation
             if key == 'mrz':
 
                 title += (
                     '\nValid expiry: '
-                    + str(result['mrz_expiry_valid'])
+                    + str(
+                        result['mrz_expiry_valid']
+                    )
                 )
 
-            # display the portrait status
             if key == 'face':
 
                 title += (
                     '\nDetected: '
-                    + str(roi is not None)
+                    + str(
+                        result['face'] is not None
+                    )
                 )
 
-            ax.set_title(
-                title,
-                fontsize=9
+            show_image(
+                axes[i],
+                rois.get(key),
+                title
             )
 
-            ax.axis('off')
-
-        # display the results
-        plt.tight_layout(
-            rect=(0, 0, 1, 0.95)
+        # display the clean image
+        show_image(
+            axes[14],
+            pipeline['stages']['clean'],
+            'Clean image'
         )
+
+        fig.suptitle(
+            f'ID Card Scanner - {path.name}',
+            fontsize=16
+        )
+
+        plt.tight_layout(
+            rect=(0, 0, 1, 0.96)
+        )
+
+        # display the detection status
+        for key, value in data.items():
+
+            status = (
+                'detected'
+                if value
+                else 'missing'
+            )
+
+            print(
+                f'  {key}: {status}'
+            )
+
+        print(
+            '  CNP valid:',
+            result['cnp_valid']
+        )
+
+        print(
+            '  MRZ expiry valid:',
+            result['mrz_expiry_valid']
+        )
+
+        # display the warnings
+        for warning in result['warnings']:
+
+            print(
+                '  Warning:',
+                warning
+            )
 
         plt.show()
 
-        # display the validation warnings
-        print(f'\n{path.name}')
-
-        if result['warnings']:
-
-            for warning in result['warnings']:
-
-                print('Warning:', warning)
-
-        else:
-
-            print('No validation warnings.')
+        plt.close(fig)
 
     except Exception as error:
 
         print(
-            f'{path.name}: {error}'
+            f'Error: {error}'
         )

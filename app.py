@@ -1,14 +1,11 @@
 import hashlib
+
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import streamlit as st
 
-from roi_extractor import (
-    load_image,
-    prepare_image,
-    extract_face
-)
+from roi_extractor import process_card
 
 from ocr_extractor import (
     process_ocr,
@@ -26,25 +23,24 @@ from doc_generator import (
 from pdf_generator import fill_pdf_document
 
 
-# configure the page
+# configure the application
 st.set_page_config(
     page_title='ID Card Scanner',
     page_icon='📄',
     layout='wide'
 )
 
+
 st.title('ID Card Scanner')
 
 st.caption(
-    'Local OCR and document completion | '
-    'Classic Romanian ID card'
+    'Image Processing, OCR and automatic '
+    'document completion'
 )
 
 st.info(
-    'Use a clear, upright, fully visible card '
-    'and a simple text-based form. '
-    'Use only data you are authorized to process. '
-    'No external OCR API is used.'
+    'Upload a clear image of a classic Romanian '
+    'ID card and a simple Word or PDF document.'
 )
 
 
@@ -61,51 +57,134 @@ LABELS = {
 }
 
 
-epoch = st.session_state.get('upload_epoch', 0)
+# display an opencv image
+def display_image(image, caption=None):
 
-left, right = st.columns(2)
+    if image is None or image.size == 0:
+
+        st.write('Not detected')
+
+        return
+
+    if image.ndim == 2:
+
+        st.image(
+            image,
+            caption=caption,
+            clamp=True
+        )
+
+    else:
+
+        st.image(
+            image,
+            caption=caption,
+            channels='BGR'
+        )
 
 
-# upload the image
-with left:
+# remove the previous generated document
+def invalidate_document():
 
-    uploaded_image = st.file_uploader(
-        'Upload ID image',
-        type=['jpg', 'jpeg', 'png'],
-        key=f'image_upload_{epoch}'
+    st.session_state.pop(
+        'generated',
+        None
+    )
+
+    st.session_state['reviewed'] = False
+
+
+# clear all the uploaded information
+def clear_session():
+
+    epoch = st.session_state.get(
+        'upload_epoch',
+        0
+    )
+
+    for key in list(
+        st.session_state.keys()
+    ):
+
+        del st.session_state[key]
+
+    st.session_state['upload_epoch'] = (
+        epoch + 1
     )
 
 
-# upload the document
+epoch = st.session_state.get(
+    'upload_epoch',
+    0
+)
+
+
+# upload the image and the document
+left, right = st.columns(2)
+
+with left:
+
+    uploaded_image = st.file_uploader(
+        'Upload ID card',
+        type=['jpg', 'jpeg', 'png'],
+        key=f'image_{epoch}'
+    )
+
 with right:
 
     uploaded_document = st.file_uploader(
         'Upload a blank document',
         type=['docx', 'pdf'],
-        key=f'document_upload_{epoch}'
+        key=f'document_{epoch}'
     )
 
 
-# identify changes to the uploaded files
-image_id = hashlib.sha256(
-    uploaded_image.getvalue()
-).hexdigest() if uploaded_image else None
-
-document_id = hashlib.sha256(
-    uploaded_document.getvalue()
-).hexdigest() if uploaded_document else None
+rotate = st.checkbox(
+    'Rotate card by 180 degrees',
+    key=f'rotate_{epoch}'
+)
 
 
-# reset the results when the image changes
-if st.session_state.get('image_id') != image_id:
+# identify the uploaded image
+image_id = None
 
-    for key in list(st.session_state.keys()):
+if uploaded_image:
 
-        if key.startswith('field_') or key in (
-            'ocr_result',
-            'processed_image',
-            'generated',
-            'reviewed'
+    image_id = (
+        hashlib.sha256(
+            uploaded_image.getvalue()
+        ).hexdigest(),
+        rotate
+    )
+
+
+# identify the uploaded document
+document_id = None
+
+if uploaded_document:
+
+    document_id = hashlib.sha256(
+        uploaded_document.getvalue()
+    ).hexdigest()
+
+
+# reset old image results
+if st.session_state.get(
+    'image_id'
+) != image_id:
+
+    for key in list(
+        st.session_state.keys()
+    ):
+
+        if (
+            key.startswith('field_')
+            or key in [
+                'pipeline',
+                'ocr_result',
+                'generated',
+                'reviewed'
+            ]
         ):
 
             del st.session_state[key]
@@ -113,16 +192,19 @@ if st.session_state.get('image_id') != image_id:
     st.session_state['image_id'] = image_id
 
 
-# reset the generated document when the input changes
-if st.session_state.get('document_id') != document_id:
+# reset the generated document
+if st.session_state.get(
+    'document_id'
+) != document_id:
 
-    st.session_state.pop('generated', None)
-    st.session_state.pop('reviewed', None)
+    invalidate_document()
 
-    st.session_state['document_id'] = document_id
+    st.session_state['document_id'] = (
+        document_id
+    )
 
 
-# extract the information
+# process the uploaded image
 if uploaded_image and st.button(
     'Extract information',
     type='primary'
@@ -130,125 +212,290 @@ if uploaded_image and st.button(
 
     try:
 
-        with st.spinner('Processing image locally...'):
+        with st.spinner(
+            'Processing the ID card...'
+        ):
 
-            image = prepare_image(
-                load_image(
-                    uploaded_image.getvalue()
-                )
+            # apply the image processing pipeline
+            pipeline = process_card(
+                uploaded_image.getvalue(),
+                rotate_180=rotate
             )
 
-            st.session_state['processed_image'] = image
+            image = pipeline['stages']['warped']
 
-            result = process_ocr(image)
+            # extract all the information
+            result = process_ocr(
+                image,
+                pipeline
+            )
 
-            st.session_state['ocr_result'] = result
+            st.session_state['pipeline'] = (
+                pipeline
+            )
 
+            st.session_state['ocr_result'] = (
+                result
+            )
+
+            # initialize the editable fields
             for key, value in result['data'].items():
 
-                st.session_state['field_' + key] = value
+                st.session_state[
+                    'field_' + key
+                ] = value
 
-            st.session_state.pop('generated', None)
-            st.session_state.pop('reviewed', None)
+            invalidate_document()
 
     except Exception as error:
 
-        st.session_state.pop('ocr_result', None)
-        st.session_state.pop('generated', None)
-
-        st.error(f'Extraction failed: {error}')
-
-
-result = st.session_state.get('ocr_result')
-
-
-if result:
-
-    # display the image processing results
-    with st.expander('Image processing debug'):
-
-        st.image(
-            result['text_detection'],
-            channels='BGR',
-            caption='Detected text'
+        st.session_state.pop(
+            'pipeline',
+            None
         )
 
-        cols = st.columns(3)
-
-        rois = result['rois'].copy()
-
-        face = extract_face(
-            st.session_state['processed_image']
+        st.session_state.pop(
+            'ocr_result',
+            None
         )
 
-        if face is not None:
+        invalidate_document()
 
-            rois['face'] = face
+        st.error(str(error))
 
-        for i, (key, roi) in enumerate(rois.items()):
 
-            if roi is not None and roi.size:
+pipeline = st.session_state.get(
+    'pipeline'
+)
 
-                cols[i % 3].image(
-                    roi,
-                    channels='BGR',
-                    caption=key
+result = st.session_state.get(
+    'ocr_result'
+)
+
+
+if pipeline and result:
+
+    st.divider()
+
+    st.subheader(
+        'Processed ID card'
+    )
+
+    card_col, face_col = st.columns(
+        [3, 1]
+    )
+
+    with card_col:
+
+        display_image(
+            pipeline['stages']['warped'],
+            'Perspective corrected image'
+        )
+
+    with face_col:
+
+        display_image(
+            result['face'],
+            'Detected portrait'
+        )
+
+    # display the image processing stages
+    with st.expander(
+        'Image Processing stages'
+    ):
+
+        columns = st.columns(2)
+
+        for i, (
+            name,
+            image
+        ) in enumerate(
+            pipeline['stages'].items()
+        ):
+
+            with columns[i % 2]:
+
+                display_image(
+                    image,
+                    name
                 )
 
-    # display the ocr warnings
-    for warning in result['warnings']:
+    # display automatic text detection
+    with st.expander(
+        'Automatic text detection'
+    ):
 
-        st.warning(warning)
+        display_image(
+            result['text_detection'],
+            'Dynamic text bounding boxes'
+        )
 
-    # display the mrz information
-    if result['mrz_data']:
+    # display the extracted regions
+    with st.expander(
+        'Individual ROI regions'
+    ):
 
-        with st.expander('MRZ comparison (review only)'):
+        columns = st.columns(3)
 
-            st.json(result['mrz_data'])
+        fields = FIELDS + ['mrz', 'face']
 
-    st.subheader('Review extracted information')
+        for i, key in enumerate(fields):
 
-    # reset the confirmation when a field is edited
-    def invalidate():
+            with columns[i % 3]:
 
-        st.session_state.pop('generated', None)
-        st.session_state['reviewed'] = False
+                display_image(
+                    result['rois'].get(key),
+                    key
+                )
 
-    cols = st.columns(2)
+    # display the validation results
+    st.subheader('Validation')
 
-    # create editable fields
+    cnp_col, mrz_col, face_col = (
+        st.columns(3)
+    )
+
+    with cnp_col:
+
+        if result['cnp_valid']:
+
+            st.success(
+                'CNP control digit: valid'
+            )
+
+        else:
+
+            st.warning(
+                'CNP requires verification'
+            )
+
+    with mrz_col:
+
+        if result['mrz_expiry_valid']:
+
+            st.success(
+                'MRZ expiry: valid'
+            )
+
+        else:
+
+            st.warning(
+                'MRZ expiry not verified'
+            )
+
+    with face_col:
+
+        if result['face'] is not None:
+
+            st.success(
+                'Portrait detected'
+            )
+
+        else:
+
+            st.warning(
+                'Portrait not detected'
+            )
+
+    # display the warnings
+    with st.expander(
+        'OCR warnings',
+        expanded=bool(
+            result['warnings']
+        )
+    ):
+
+        for warning in result['warnings']:
+
+            st.warning(warning)
+
+        if not result['warnings']:
+
+            st.success(
+                'No validation warnings'
+            )
+
+    with st.expander(
+        'OCR and MRZ comparison'
+    ):
+
+        st.write(
+            'Individual OCR'
+        )
+
+        st.json(
+            result['individual_ocr']
+        )
+
+        st.write(
+            'MRZ information'
+        )
+
+        st.json(
+            result['mrz_data']
+        )
+
+        st.write(
+            'Information sources'
+        )
+
+        st.json(
+            result['sources']
+        )
+
+    st.caption(
+        'Control digit validation does not '
+        'prove document authenticity.'
+    )
+
+    # allow the user to correct every value
+    st.subheader(
+        'Review extracted information'
+    )
+
+    columns = st.columns(2)
+
     for i, key in enumerate(FIELDS):
 
-        cols[i % 2].text_input(
-            LABELS[key],
-            key='field_' + key,
-            on_change=invalidate
-        )
+        with columns[i % 2]:
+
+            st.text_input(
+                LABELS[key],
+                key='field_' + key,
+                on_change=invalidate_document
+            )
 
     data = {
         key: st.session_state.get(
-            'field_' + key, ''
+            'field_' + key,
+            ''
         ).strip()
 
         for key in FIELDS
     }
 
-    # check the corrected cnp
-    if data['cnp'] and not validate_cnp(data['cnp']):
+    # validate the corrected cnp
+    invalid_cnp = bool(
+        data['cnp']
+        and not validate_cnp(
+            data['cnp']
+        )
+    )
+
+    if invalid_cnp:
 
         st.error(
-            'CNP control digit is invalid. '
-            'Please correct it.'
+            'Please correct the CNP.'
         )
-
-    st.caption(
-        'Checksum checks do not prove the identity '
-        'or authenticity of the card.'
-    )
 
     # analyze the uploaded document
     if uploaded_document:
+
+        st.divider()
+
+        st.subheader(
+            'Document completion'
+        )
 
         suffix = Path(
             uploaded_document.name
@@ -256,9 +503,9 @@ if result:
 
         try:
 
-            with TemporaryDirectory() as directory:
+            with TemporaryDirectory() as folder:
 
-                source = Path(directory) / (
+                source = Path(folder) / (
                     'input' + suffix
                 )
 
@@ -266,61 +513,65 @@ if result:
                     uploaded_document.getvalue()
                 )
 
-                analysis = analyze_document(source)
+                analysis = analyze_document(
+                    source
+                )
 
             st.write(
                 'Detected document fields:',
-                ', '.join(analysis['detected_fields'])
-                or 'none'
+                ', '.join(
+                    analysis['detected_fields']
+                ) or 'None'
             )
 
-            prepared = prepare_data(data)
+            prepared = prepare_data(
+                data
+            )
 
             missing = [
-                k for k in analysis['detected_fields']
-                if not prepared.get(k)
+                key
+                for key in analysis['detected_fields']
+
+                if not prepared.get(key)
             ]
 
             if missing:
 
                 st.warning(
-                    'These blanks will stay empty: '
+                    'These fields will remain empty: '
                     + ', '.join(missing)
                 )
 
-            # confirm the reviewed information
-            confirmed = st.checkbox(
-                'I have reviewed the data and confirm '
-                'document completion.',
+            # confirm the reviewed data
+            reviewed = st.checkbox(
+                'I have reviewed the extracted information.',
                 key='reviewed'
-            )
-
-            invalid = bool(
-                data['cnp']
-                and not validate_cnp(data['cnp'])
             )
 
             # generate the completed document
             if st.button(
                 'Generate document',
                 disabled=(
-                    not confirmed
-                    or invalid
+                    not reviewed
+                    or invalid_cnp
                     or not analysis['detected_fields']
                 )
             ):
 
                 st.session_state.pop(
-                    'generated', None
+                    'generated',
+                    None
                 )
 
-                with TemporaryDirectory() as directory:
+                with TemporaryDirectory() as folder:
 
-                    source = Path(directory) / (
+                    folder = Path(folder)
+
+                    source = folder / (
                         'input' + suffix
                     )
 
-                    output = Path(directory) / (
+                    output = folder / (
                         'completed' + suffix
                     )
 
@@ -328,62 +579,69 @@ if result:
                         uploaded_document.getvalue()
                     )
 
-                    generator = (
-                        fill_word_document
-                        if suffix == '.docx'
-                        else fill_pdf_document
-                    )
+                    if suffix == '.docx':
 
-                    count = generator(
-                        source,
-                        output,
-                        data
-                    )
+                        count = fill_word_document(
+                            source,
+                            output,
+                            data
+                        )
 
-                    st.session_state['generated'] = (
-                        output.read_bytes(),
-                        'completed' + suffix,
-                        count
-                    )
+                    else:
+
+                        count = fill_pdf_document(
+                            source,
+                            output,
+                            data
+                        )
+
+                    st.session_state['generated'] = {
+                        'content': output.read_bytes(),
+                        'filename': 'completed' + suffix,
+                        'count': count
+                    }
 
         except Exception as error:
 
             st.error(
-                f'Document processing failed: {error}'
+                f'Document processing error: {error}'
             )
 
     # download the generated document
-    if st.session_state.get('generated'):
+    generated = st.session_state.get(
+        'generated'
+    )
 
-        content, filename, count = (
-            st.session_state['generated']
-        )
+    if generated:
 
         st.success(
-            f'Filled {count} blanks. '
-            'Review the downloaded document.'
+            f"Completed {generated['count']} fields."
         )
+
+        filename = generated['filename']
+
+        if filename.endswith('.pdf'):
+
+            mime = 'application/pdf'
+
+        else:
+
+            mime = (
+                'application/vnd.openxmlformats-'
+                'officedocument.wordprocessingml.document'
+            )
 
         st.download_button(
             'Download completed document',
-            content,
+            data=generated['content'],
             file_name=filename,
-            mime=(
-                'application/pdf'
-                if filename.endswith('.pdf')
-                else
-                'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
-            )
+            mime=mime
         )
 
 
-# clear all session data
-if st.button('Clear session data'):
+st.divider()
 
-    for key in list(st.session_state.keys()):
-
-        del st.session_state[key]
-
-    st.session_state['upload_epoch'] = epoch + 1
-
-    st.rerun()
+st.button(
+    'Clear session data',
+    on_click=clear_session
+)

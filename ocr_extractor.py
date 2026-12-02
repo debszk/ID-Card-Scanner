@@ -1,20 +1,35 @@
 import re
+
 from datetime import datetime
+from collections import Counter
 from statistics import median
 
+import cv2
+import pytesseract
+
 from roi_extractor import (
+    get_roi_variants,
     detect_text_regions,
     group_text_lines,
     normalize_word,
     crop_words,
-    visualize_text_regions
+    visualize_text_regions,
+    extract_face
 )
 
+
 FIELDS = [
-    'last_name', 'first_name', 'cnp',
-    'series', 'number', 'address',
-    'issued_by', 'issue_date', 'expiry_date'
+    'last_name',
+    'first_name',
+    'cnp',
+    'series',
+    'number',
+    'address',
+    'issued_by',
+    'issue_date',
+    'expiry_date'
 ]
+
 
 LABELS = {
     'last_name': r'\b(?:nume|nom|last\s+name)\b',
@@ -22,37 +37,61 @@ LABELS = {
     'nationality': r'\b(?:cetatenie|nationalite|nationality)\b',
     'birthplace': r'\b(?:locul\s+nasterii|lieu\s+de\s+naissance|place\s+of\s+birth)\b',
     'address': r'\b(?:domiciliu|adresse|address)\b',
-    'issued_by': r'\b(?:emisa(?:\s+de)?|delivree|issued\s+by)\b',
+    'issued_by': r'\b(?:emisa|delivree|issued\s+by)\b',
     'validity': r'\b(?:valabilitate|validite|validity)\b',
     'sex': r'\b(?:sex|sexe)\b'
 }
 
-DATE = r'\d{2}[./]\d{2}[./](?:\d{4}|\d{2})'
+
+DATE = r'\d{2}[./]\d{2}[./](?:\d{4}|\d{2})(?!\d)'
+
+SERIES_NUMBER = (
+    r'\b([A-Z]{2})\s*(?:NR\.?\s*)?(\d{6})(?!\d)'
+)
 
 
+# validate the cnp control digit
 def validate_cnp(cnp):
 
-    # verify the control digit
-    if not re.fullmatch(r'[0-9]{13}', cnp or '') or cnp[0] == '0':
+    if not re.fullmatch(
+        r'[0-9]{13}',
+        cnp or ''
+    ):
         return False
 
-    check = sum(
+    if cnp[0] == '0':
+        return False
+
+    control = '279146358279'
+
+    total = sum(
         int(a) * int(b)
-        for a, b in zip(cnp, '279146358279')
-    ) % 11
+        for a, b in zip(cnp, control)
+    )
 
-    return int(cnp[-1]) == (1 if check == 10 else check)
+    check = total % 11
+
+    if check == 10:
+        check = 1
+
+    return int(cnp[-1]) == check
 
 
+# normalize the date format
 def normalize_date(text):
 
     text = text.replace('/', '.')
 
-    for fmt in ('%d.%m.%Y', '%d.%m.%y'):
+    for fmt in [
+        '%d.%m.%Y',
+        '%d.%m.%y'
+    ]:
 
         try:
+
             return datetime.strptime(
-                text, fmt
+                text,
+                fmt
             ).strftime('%d.%m.%Y')
 
         except ValueError:
@@ -61,75 +100,140 @@ def normalize_date(text):
     return ''
 
 
+# calculate the mrz control digit
 def mrz_checksum(text):
 
-    weights = (7, 3, 1)
+    weights = [7, 3, 1]
 
-    return sum(
-        (
-            int(c) if c.isdigit()
-            else ord(c) - 55 if 'A' <= c <= 'Z'
-            else 0
-        ) * weights[i % 3]
+    total = 0
 
-        for i, c in enumerate(text)
+    for i, char in enumerate(text):
 
-    ) % 10
+        if char.isdigit():
+
+            value = int(char)
+
+        elif 'A' <= char <= 'Z':
+
+            value = ord(char) - 55
+
+        else:
+
+            value = 0
+
+        total += value * weights[i % 3]
+
+    return total % 10
 
 
+# parse the mrz of the classic romanian id
 def parse_mrz(text):
-
-    # parse the classic romanian id layout
-    lines = [
-        re.sub(r'[^A-Z0-9<]', '', line.upper())
-        for line in text.splitlines()
-    ]
 
     result = {}
 
+    lines = [
+        re.sub(
+            r'[^A-Z0-9<]',
+            '',
+            line.upper()
+        )
+        for line in text.splitlines()
+    ]
+
     for line in lines:
 
-        if line.startswith('IDROU') and '<<' in line[5:]:
+        # read the names from the first line
+        if line.startswith('IDROU'):
 
-            last, first = line[5:].split('<<', 1)
+            names = line[5:]
 
-            if (
-                re.fullmatch(r'[A-Z<]+', last)
-                and re.fullmatch(r'[A-Z<]+', first)
-                and first.strip('<')
-            ):
+            if '<<' in names:
 
-                result['last_name'] = last.replace('<', ' ').strip()
-                result['first_name'] = first.replace('<', ' ').strip()
+                last, first = names.split(
+                    '<<',
+                    1
+                )
 
-        match = re.match(
-            r'^([A-Z]{2})(\d{6})[<0-9]*ROU\d{6}[MF<](\d{6})(\d)',
+                last = last.replace(
+                    '<',
+                    ' '
+                ).strip()
+
+                first = first.replace(
+                    '<',
+                    ' '
+                ).strip()
+
+                if re.fullmatch(
+                    r'[A-Z ]+',
+                    last
+                ):
+
+                    result['last_name'] = last
+
+                if re.fullmatch(
+                    r'[A-Z ]+',
+                    first
+                ):
+
+                    result['first_name'] = first
+
+        # read the series and number
+        document = re.match(
+            r'^([A-Z]{2})(\d{6})[<0-9]*ROU',
             line
         )
 
-        if match:
+        if document:
 
-            result['series'], result['number'] = match.group(1, 2)
-
-            raw, digit = match.group(3, 4)
-
-            result['expiry_valid'] = (
-                mrz_checksum(raw) == int(digit)
+            result['series'] = (
+                document.group(1)
             )
 
-            try:
+            result['number'] = (
+                document.group(2)
+            )
 
-                result['expiry_date'] = datetime.strptime(
-                    raw, '%y%m%d'
-                ).strftime('%d.%m.%Y')
+        # read the expiry date after the birth date
+        if document:
 
-            except ValueError:
+            match = re.search(
+                r'ROU\d{6}\d?[MF<](\d{6})(\d)',
+                line
+            )
 
-                result['expiry_valid'] = False
+            if match:
+
+                raw_date = match.group(1)
+
+                check_digit = int(
+                    match.group(2)
+                )
+
+                try:
+
+                    expiry = datetime.strptime(
+                        raw_date,
+                        '%y%m%d'
+                    )
+
+                    result['expiry_date'] = (
+                        expiry.strftime('%d.%m.%Y')
+                    )
+
+                    result['expiry_valid'] = (
+                        mrz_checksum(raw_date)
+                        == check_digit
+                    )
+
+                except ValueError:
+
+                    result['expiry_valid'] = False
 
     return result
 
 
+# find the words belonging to a regex match
 def span_words(line, start, end):
 
     words = []
@@ -137,9 +241,12 @@ def span_words(line, start, end):
 
     for word in line['words']:
 
-        stop = position + len(word['text'])
+        stop = position + len(
+            word['text']
+        )
 
         if position < end and stop > start:
+
             words.append(word)
 
         position = stop + 1
@@ -147,10 +254,14 @@ def span_words(line, start, end):
     return words
 
 
+# dynamic field detection used as a fallback
 def locate_fields(lines):
 
-    # identify fields using text and relative positions
-    values = dict.fromkeys(FIELDS, '')
+    values = dict.fromkeys(
+        FIELDS,
+        ''
+    )
+
     boxes = {}
     labels = {}
     mrz_lines = []
@@ -158,114 +269,175 @@ def locate_fields(lines):
     if not lines:
         return values, boxes
 
-    typical = median(l['height'] for l in lines)
+    typical = median(
+        line['height']
+        for line in lines
+    )
 
     for i, line in enumerate(lines):
 
-        normalized = normalize_word(line['text'])
-        compact = re.sub(r'\s+', '', line['text'].upper())
+        text = line['text']
 
-        # locate the mrz lines
+        normalized = normalize_word(text)
+
+        compact = re.sub(
+            r'\s+',
+            '',
+            text.upper()
+        )
+
+        # detect the mrz
         if (
-            re.search(r'IDROU[A-Z<]', compact)
-            or re.search(r'[A-Z]{2}\d{6}[<0-9]*ROU\d', compact)
+            compact.startswith('IDROU')
+            or re.search(
+                r'[A-Z]{2}\d{6}[<0-9]*ROU',
+                compact
+            )
         ):
 
             mrz_lines.append(line)
+
             continue
 
-        # locate the field labels
+        # locate the labels
         for key, pattern in LABELS.items():
 
-            match = re.search(pattern, normalized)
+            match = re.search(
+                pattern,
+                normalized
+            )
 
             if match and key not in labels:
 
                 words = span_words(
-                    line, match.start(), match.end()
+                    line,
+                    *match.span()
                 )
 
                 if words:
+
                     labels[key] = (
                         i,
-                        min(w['x'] for w in words)
+                        min(
+                            w['x']
+                            for w in words
+                        )
                     )
 
-        # locate the cnp
-        for m in re.finditer(
+        # detect the cnp
+        for match in re.finditer(
             r'(?<!\d)\d{13}(?!\d)',
-            line['text']
+            text
         ):
 
-            if not values['cnp'] or validate_cnp(m.group()):
+            if (
+                not values['cnp']
+                or validate_cnp(match.group())
+            ):
 
-                values['cnp'] = m.group()
-                boxes['cnp'] = span_words(line, *m.span())
+                values['cnp'] = match.group()
 
-        # locate the series and number
-        m = re.search(
-            r'\b([A-Z]{2})\s*(?:NR\.?\s*)?(\d{6})\b',
-            line['text'].upper()
+                boxes['cnp'] = span_words(
+                    line,
+                    *match.span()
+                )
+
+        # detect the series and number
+        match = re.search(
+            SERIES_NUMBER,
+            text.upper()
         )
 
-        if m and not values['number']:
+        if match and not values['number']:
 
-            values['series'], values['number'] = m.group(1, 2)
-            boxes['series_number'] = span_words(line, *m.span())
+            values['series'] = match.group(1)
 
-        # locate the validity dates
-        m = re.search(
-            rf'({DATE})\s*[-–—]\s*({DATE})',
-            line['text']
-        )
+            values['number'] = match.group(2)
 
-        if m and not values['issue_date']:
-
-            values['issue_date'], values['expiry_date'] = (
-                normalize_date(m.group(j))
-                for j in (1, 2)
+            boxes['series_number'] = span_words(
+                line,
+                *match.span()
             )
 
-            issue_words = span_words(line, *m.span(1))
-            expiry_words = span_words(line, *m.span(2))
+        # detect the validity dates
+        match = re.search(
+            rf'({DATE})\s*[-–—]\s*({DATE})',
+            text
+        )
 
-            if any(w in expiry_words for w in issue_words):
+        if match and not values['issue_date']:
 
-                # both dates may belong to the same bounding box
-                boxes['validity_dates'] = span_words(
-                    line, *m.span()
+            values['issue_date'] = normalize_date(
+                match.group(1)
+            )
+
+            values['expiry_date'] = normalize_date(
+                match.group(2)
+            )
+
+            first = span_words(
+                line,
+                *match.span(1)
+            )
+
+            second = span_words(
+                line,
+                *match.span(2)
+            )
+
+            if any(w in second for w in first):
+
+                boxes['validity_dates'] = (
+                    span_words(
+                        line,
+                        *match.span()
+                    )
                 )
 
             else:
 
-                boxes['issue_date'] = issue_words
-                boxes['expiry_date'] = expiry_words
+                boxes['issue_date'] = first
+                boxes['expiry_date'] = second
 
-    def collect_below(key, stop_keys, multiline=False):
+    # collect text below a label
+    def collect_below(
+        key,
+        stop_keys,
+        multiline=False
+    ):
 
         if key not in labels:
             return
 
         index, x = labels[key]
+
         anchor = lines[index]
 
-        # find the next label in the same column
         stops = [
-            j for k, (j, lx) in labels.items()
-            if k in stop_keys
+            j for name, (j, lx) in labels.items()
+
+            if name in stop_keys
             and j > index
             and abs(lx - x) <= 4 * typical
         ]
 
-        stop = min(stops, default=len(lines))
+        stop = min(
+            stops,
+            default=len(lines)
+        )
 
         selected = []
         pieces = []
 
         for line in lines[index + 1:stop]:
 
-            if line['center'] - anchor['center'] > typical * (
-                7 if multiline else 3.2
+            distance = (
+                line['center']
+                - anchor['center']
+            )
+
+            if distance > typical * (
+                9 if multiline else 4
             ):
                 break
 
@@ -277,7 +449,10 @@ def locate_fields(lines):
                 if w['x'] >= x - 1.5 * typical
             ]
 
-            if not words or words[0]['x'] > x + 3 * typical:
+            if not words:
+                continue
+
+            if words[0]['x'] > x + 3 * typical:
                 continue
 
             run = []
@@ -285,7 +460,10 @@ def locate_fields(lines):
             for word in words:
 
                 if (
-                    re.search(DATE, word['text'])
+                    re.search(
+                        DATE,
+                        word['text']
+                    )
                     or re.search(
                         LABELS['validity'],
                         word['normalized_text']
@@ -293,30 +471,45 @@ def locate_fields(lines):
                 ):
                     break
 
-                if run and word['x'] - (
-                    run[-1]['x'] + run[-1]['width']
-                ) > 4 * typical:
-                    break
+                if run:
+
+                    gap = word['x'] - (
+                        run[-1]['x']
+                        + run[-1]['width']
+                    )
+
+                    if gap > 4 * typical:
+                        break
 
                 run.append(word)
 
             text = ' '.join(
                 w['text'] for w in run
-            ).strip()
+            )
 
-            if not text or any(
-                re.search(p, normalize_word(text))
-                for p in LABELS.values()
-            ):
+            if not text:
                 continue
 
-            if key in ('last_name', 'first_name') and (
-                not re.fullmatch(r"[\w\s'’\-]+", text)
-                or any(c.isdigit() for c in text)
+            if any(
+                re.search(
+                    pattern,
+                    normalize_word(text)
+                )
+                for pattern in LABELS.values()
             ):
+
                 continue
+
+            if key in [
+                'last_name',
+                'first_name'
+            ]:
+
+                if not clean_name(text):
+                    continue
 
             selected.extend(run)
+
             pieces.append(text)
 
             if not multiline:
@@ -325,22 +518,33 @@ def locate_fields(lines):
         if selected:
 
             values[key] = ' '.join(pieces)
+
             boxes[key] = selected
 
     collect_below(
         'last_name',
-        {'first_name', 'nationality', 'birthplace', 'address'}
+        {
+            'first_name',
+            'nationality',
+            'birthplace',
+            'address'
+        }
     )
 
     collect_below(
         'first_name',
-        {'nationality', 'birthplace', 'address', 'issued_by'}
+        {
+            'nationality',
+            'birthplace',
+            'address',
+            'issued_by'
+        }
     )
 
     collect_below(
         'address',
         {'issued_by'},
-        True
+        multiline=True
     )
 
     collect_below(
@@ -351,168 +555,754 @@ def locate_fields(lines):
     if mrz_lines:
 
         boxes['mrz'] = [
-            w for line in mrz_lines
-            for w in line['words']
+            word
+            for line in mrz_lines
+            for word in line['words']
         ]
 
     return values, boxes
 
 
-def process_ocr(image):
+# preprocess an individual roi
+def preprocess_roi(
+    image,
+    method='gray'
+):
 
-    regions = detect_text_regions(image)
-    lines = group_text_lines(regions)
+    if image is None or image.size == 0:
+        return None
 
-    data, boxes = locate_fields(lines)
+    if image.ndim == 3:
 
-    # try otsu for missing fields
-    if any(not v for v in data.values()):
-
-        alternative = detect_text_regions(
-            image, method='otsu'
-        )
-
-        other_data, other_boxes = locate_fields(
-            group_text_lines(alternative)
-        )
-
-        for key in FIELDS:
-
-            if not data[key] and other_data[key]:
-
-                data[key] = other_data[key]
-
-                box_key = (
-                    'series_number'
-                    if key in ('series', 'number')
-                    else key
-                )
-
-                if box_key in other_boxes:
-
-                    boxes[box_key] = other_boxes[box_key]
-
-                elif (
-                    key in ('issue_date', 'expiry_date')
-                    and 'validity_dates' in other_boxes
-                ):
-
-                    boxes['validity_dates'] = other_boxes['validity_dates']
-
-        if 'mrz' not in boxes and 'mrz' in other_boxes:
-            boxes['mrz'] = other_boxes['mrz']
-
-    mrz_lines = [
-        l['text'] for l in lines
-        if re.search(
-            r'IDROU|[A-Z]{2}\d{6}[<0-9]*ROU',
-            l['text'].replace(' ', '').upper()
-        )
-    ]
-
-    mrz = parse_mrz('\n'.join(mrz_lines))
-
-    # read the mrz again using its own character set
-    if 'mrz' in boxes:
-
-        import cv2
-        import pytesseract
-
-        crop = crop_words(
+        gray = cv2.cvtColor(
             image,
-            boxes['mrz'],
-            padding=6
+            cv2.COLOR_BGR2GRAY
         )
 
-        if crop is not None:
+    else:
 
-            gray = cv2.cvtColor(
-                crop,
-                cv2.COLOR_BGR2GRAY
-            )
+        gray = image.copy()
 
-            gray = cv2.resize(
-                gray, None,
-                fx=2, fy=2,
-                interpolation=cv2.INTER_CUBIC
-            )
+    # enlarge small characters
+    gray = cv2.resize(
+        gray,
+        None,
+        fx=3,
+        fy=3,
+        interpolation=cv2.INTER_CUBIC
+    )
 
-            raw = pytesseract.image_to_string(
-                gray,
-                lang='eng',
-                config='--psm 6 -c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789<'
-            )
+    if method == 'otsu':
 
-            second = parse_mrz(raw)
+        gray = cv2.GaussianBlur(
+            gray,
+            (3, 3),
+            0
+        )
 
-            for key, value in second.items():
+        gray = cv2.threshold(
+            gray,
+            0,
+            255,
+            cv2.THRESH_BINARY + cv2.THRESH_OTSU
+        )[1]
 
-                if key not in mrz:
-                    mrz[key] = value
+    # keep a light background
+    if cv2.mean(gray)[0] < 100:
 
-            if second.get('expiry_valid') and not mrz.get('expiry_valid'):
+        gray = cv2.bitwise_not(gray)
 
-                mrz['expiry_date'] = second['expiry_date']
-                mrz['expiry_valid'] = True
+    # add a white border
+    gray = cv2.copyMakeBorder(
+        gray,
+        15,
+        15,
+        15,
+        15,
+        cv2.BORDER_CONSTANT,
+        value=255
+    )
 
-    warnings = []
+    return gray
 
-    if not validate_cnp(data['cnp']):
-        warnings.append('CNP absent or invalid control digit.')
 
-    for key in FIELDS:
+# read text from an individual roi
+def extract_text(
+    image,
+    psm=7,
+    lang='ron+eng',
+    whitelist=None,
+    method='gray'
+):
 
-        if not data[key]:
-            warnings.append(f'Missing field: {key}.')
+    processed = preprocess_roi(
+        image,
+        method
+    )
 
-    if not mrz:
-        warnings.append('MRZ could not be parsed.')
+    if processed is None:
+        return ''
 
-    elif not mrz.get('expiry_valid', False):
-        warnings.append('MRZ expiry could not be verified.')
+    config = f'--psm {psm}'
 
-    # compare the printed information with the mrz
-    for key in (
-        'last_name', 'first_name',
-        'series', 'number', 'expiry_date'
+    if whitelist:
+
+        config += (
+            ' -c tessedit_char_whitelist='
+            + whitelist
+        )
+
+    return pytesseract.image_to_string(
+        processed,
+        lang=lang,
+        config=config
+    ).strip()
+
+
+# clean the extracted names
+def clean_name(text):
+
+    text = ' '.join(text.split())
+
+    text = text.strip(
+        '.,:;|/ '
+    )
+
+    if not text:
+        return ''
+
+    if not re.fullmatch(
+        r"[^\W\d_]+(?:[ '’\-][^\W\d_]+)*",
+        text
     ):
 
-        if data[key] and mrz.get(key):
+        return ''
 
-            a = re.sub(
-                r'[^a-z0-9]', '',
+    normalized = normalize_word(text)
+
+    if any(
+        re.search(pattern, normalized)
+        for pattern in LABELS.values()
+    ):
+
+        return ''
+
+    return text.upper()
+
+
+# clean the address and issuing authority
+def clean_text(text):
+
+    lines = []
+
+    for line in text.splitlines():
+
+        line = line.strip()
+
+        normalized = normalize_word(line)
+
+        if not line:
+            continue
+
+        if any(
+            re.search(pattern, normalized)
+            for pattern in LABELS.values()
+        ):
+
+            continue
+
+        lines.append(line)
+
+    text = ' '.join(lines)
+
+    return ' '.join(text.split())
+
+
+# identify a valid cnp in the text
+def clean_cnp(text):
+
+    candidates = re.findall(
+        r'(?<!\d)\d{13}(?!\d)',
+        re.sub(r'\s+', '', text)
+    )
+
+    for candidate in candidates:
+
+        if validate_cnp(candidate):
+
+            return candidate
+
+    return ''
+
+
+# clean the document series
+def clean_series(text):
+
+    text = re.sub(
+        r'[\s.]+',
+        '',
+        text.upper()
+    )
+
+    if re.fullmatch(
+        r'[A-Z]{2}',
+        text
+    ):
+
+        if text != 'NR':
+
+            return text
+
+    return ''
+
+
+# clean the document number
+def clean_number(text):
+
+    text = re.sub(
+        r'\s+',
+        '',
+        text
+    )
+
+    if re.fullmatch(
+        r'\d{6}',
+        text
+    ):
+
+        return text
+
+    return ''
+
+
+# clean a single date
+def clean_date(text):
+
+    matches = re.findall(
+        DATE,
+        text
+    )
+
+    if len(matches) != 1:
+        return ''
+
+    return normalize_date(
+        matches[0]
+    )
+
+
+# extract the series and number together
+def clean_series_number(text):
+
+    match = re.search(
+        SERIES_NUMBER,
+        text.upper()
+    )
+
+    if match:
+
+        if match.group(1) != 'NR':
+
+            return (
+                match.group(1),
+                match.group(2)
+            )
+
+    return None
+
+
+# extract both validity dates
+def clean_validity(text):
+
+    dates = re.findall(
+        DATE,
+        text
+    )
+
+    if len(dates) != 2:
+        return None
+
+    first = normalize_date(dates[0])
+
+    second = normalize_date(dates[1])
+
+    if not first or not second:
+        return None
+
+    issue = datetime.strptime(
+        first,
+        '%d.%m.%Y'
+    )
+
+    expiry = datetime.strptime(
+        second,
+        '%d.%m.%Y'
+    )
+
+    if issue > expiry:
+        return None
+
+    return first, second
+
+
+# read a field using multiple image variants
+def read_candidates(
+    variants,
+    key,
+    cleaner,
+    psm=7,
+    whitelist=None
+):
+
+    candidates = []
+
+    for variant, method in [
+        ('normalized', 'gray'),
+        ('color', 'otsu'),
+        ('clean', 'gray')
+    ]:
+
+        roi = variants.get(
+            variant,
+            {}
+        ).get(key)
+
+        if roi is None:
+            continue
+
+        raw = extract_text(
+            roi,
+            psm=psm,
+            whitelist=whitelist,
+            method=method
+        )
+
+        value = cleaner(raw)
+
+        if value:
+
+            candidates.append(value)
+
+    return candidates
+
+
+# select the most frequent valid reading
+def select_candidate(candidates):
+
+    if not candidates:
+        return ''
+
+    return Counter(
+        candidates
+    ).most_common(1)[0][0]
+
+
+# read both mrz lines using multiple methods
+def extract_mrz(variants):
+
+    best = {}
+    raw_results = []
+
+    for variant, method in [
+        ('normalized', 'gray'),
+        ('color', 'gray'),
+        ('color', 'otsu'),
+        ('clean', 'gray')
+    ]:
+
+        roi = variants.get(
+            variant,
+            {}
+        ).get('mrz')
+
+        if roi is None:
+            continue
+
+        raw = extract_text(
+            roi,
+            psm=6,
+            lang='eng',
+            whitelist=(
+                'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+                '0123456789<'
+            ),
+            method=method
+        )
+
+        if raw:
+
+            raw_results.append(raw)
+
+        parsed = parse_mrz(raw)
+
+        # prefer a reading with a valid expiry
+        score = len(parsed)
+
+        if parsed.get('expiry_valid'):
+            score += 10
+
+        best_score = len(best)
+
+        if best.get('expiry_valid'):
+            best_score += 10
+
+        if score > best_score:
+
+            best = parsed
+
+    return best, raw_results
+
+
+# process the entire id card
+def process_ocr(image, pipeline=None):
+
+    data = dict.fromkeys(
+        FIELDS,
+        ''
+    )
+
+    warnings = []
+    sources = {}
+    candidates = {}
+
+    # use the existing preprocessing results
+    if pipeline is not None:
+
+        variants = pipeline['rois']
+
+    else:
+
+        variants = get_roi_variants(
+            image
+        )
+
+    rois = variants['color'].copy()
+
+    # select the ocr settings for each field
+    settings = {
+        'last_name': (
+            clean_name, 7, None
+        ),
+
+        'first_name': (
+            clean_name, 7, None
+        ),
+
+        'cnp': (
+            clean_cnp, 7,
+            '0123456789'
+        ),
+
+        'series': (
+            clean_series, 7,
+            'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+        ),
+
+        'number': (
+            clean_number, 7,
+            '0123456789'
+        ),
+
+        'address': (
+            clean_text, 6, None
+        ),
+
+        'issued_by': (
+            clean_text, 7, None
+        ),
+
+        'issue_date': (
+            clean_date, 7,
+            '0123456789./'
+        ),
+
+        'expiry_date': (
+            clean_date, 7,
+            '0123456789./'
+        )
+    }
+
+    # read every field separately
+    for key, (
+        cleaner,
+        psm,
+        whitelist
+    ) in settings.items():
+
+        readings = read_candidates(
+            variants,
+            key,
+            cleaner,
+            psm,
+            whitelist
+        )
+
+        candidates[key] = readings
+
+        selected = select_candidate(
+            readings
+        )
+
+        if selected:
+
+            data[key] = selected
+
+            sources[key] = 'individual roi'
+
+        if len(set(readings)) > 1:
+
+            warnings.append(
+                f'OCR disagreement: {key}.'
+            )
+
+    # read the series and number together
+    document_candidates = read_candidates(
+        variants,
+        'series_number',
+        clean_series_number
+    )
+
+    document = select_candidate(
+        document_candidates
+    )
+
+    if document:
+
+        for key, value in zip(
+            ['series', 'number'],
+            document
+        ):
+
+            if not data[key]:
+
+                data[key] = value
+
+                sources[key] = 'combined document roi'
+
+            elif data[key] != value:
+
+                warnings.append(
+                    f'Document number disagreement: {key}.'
+                )
+
+    # read both dates together for comparison
+    validity_candidates = read_candidates(
+        variants,
+        'validity_dates',
+        clean_validity
+    )
+
+    validity = select_candidate(
+        validity_candidates
+    )
+
+    if validity:
+
+        for key, value in zip(
+            ['issue_date', 'expiry_date'],
+            validity
+        ):
+
+            if (
+                data[key]
+                and data[key] != value
+            ):
+
+                warnings.append(
+                    f'Validity date disagreement: {key}.'
+                )
+
+            # the full validity interval is less
+            # likely to contain a truncated date
+            data[key] = value
+
+            sources[key] = 'combined validity roi'
+
+    individual_ocr = data.copy()
+
+    # detect text dynamically
+    regions = detect_text_regions(
+        image
+    )
+
+    lines = group_text_lines(
+        regions
+    )
+
+    dynamic_data, dynamic_boxes = (
+        locate_fields(lines)
+    )
+
+    # use dynamic detection for missing fields
+    for key in FIELDS:
+
+        if data[key]:
+            continue
+
+        value = dynamic_data.get(
+            key,
+            ''
+        )
+
+        if not value:
+            continue
+
+        cleaner = settings[key][0]
+
+        value = cleaner(value)
+
+        if not value:
+            continue
+
+        data[key] = value
+
+        sources[key] = 'dynamic text detection'
+
+        if key in dynamic_boxes:
+
+            roi = crop_words(
+                image,
+                dynamic_boxes[key]
+            )
+
+            if roi is not None:
+
+                rois[key] = roi
+
+    # read and validate the mrz
+    mrz, mrz_raw = extract_mrz(
+        variants
+    )
+
+    # recover missing values from the mrz
+    for key in [
+        'last_name',
+        'first_name',
+        'series',
+        'number',
+        'expiry_date'
+    ]:
+
+        value = mrz.get(key)
+
+        if not value:
+            continue
+
+        if key == 'expiry_date':
+
+            if not mrz.get('expiry_valid'):
+                continue
+
+        if not data[key]:
+
+            data[key] = value
+
+            sources[key] = 'mrz'
+
+            warnings.append(
+                f'{key} recovered from MRZ. Verify manually.'
+            )
+
+        else:
+
+            printed = re.sub(
+                r'[^a-z0-9]',
+                '',
                 normalize_word(data[key])
             )
 
-            b = re.sub(
-                r'[^a-z0-9]', '',
-                normalize_word(mrz[key])
+            machine = re.sub(
+                r'[^a-z0-9]',
+                '',
+                normalize_word(value)
             )
 
-            if a != b:
+            if printed != machine:
+
                 warnings.append(
-                    f'MRZ mismatch: {key}. Review manually.'
+                    f'MRZ mismatch: {key}.'
                 )
 
-    if data['issue_date'] and data['expiry_date']:
-
-        if datetime.strptime(
-            data['issue_date'], '%d.%m.%Y'
-        ) > datetime.strptime(
-            data['expiry_date'], '%d.%m.%Y'
-        ):
-
-            warnings.append('Issue date is after expiry date.')
-
-    return dict(
-        data=data,
-        cnp_valid=validate_cnp(data['cnp']),
-        mrz_data=mrz,
-        mrz_expiry_valid=mrz.get('expiry_valid', False),
-        warnings=warnings,
-        rois={
-            k: crop_words(image, w)
-            for k, w in boxes.items()
-        },
-        text_detection=visualize_text_regions(image, regions)
+    # validate the cnp
+    cnp_valid = validate_cnp(
+        data['cnp']
     )
+
+    if not cnp_valid:
+
+        warnings.append(
+            'CNP absent or invalid control digit.'
+        )
+
+    # check the validity dates
+    if (
+        data['issue_date']
+        and data['expiry_date']
+    ):
+
+        issue = datetime.strptime(
+            data['issue_date'],
+            '%d.%m.%Y'
+        )
+
+        expiry = datetime.strptime(
+            data['expiry_date'],
+            '%d.%m.%Y'
+        )
+
+        if issue > expiry:
+
+            warnings.append(
+                'Issue date is after expiry date.'
+            )
+
+    # check the mrz validation
+    mrz_valid = mrz.get(
+        'expiry_valid',
+        False
+    )
+
+    if not mrz_valid:
+
+        warnings.append(
+            'MRZ expiry could not be verified.'
+        )
+
+    # report missing information
+    for key in FIELDS:
+
+        if not data[key]:
+
+            warnings.append(
+                f'Missing field: {key}.'
+            )
+
+    # get the detected portrait
+    if pipeline is not None:
+
+        face = pipeline['face']
+
+    else:
+
+        face = extract_face(image)
+
+    rois['face'] = face
+
+    return {
+        'data': data,
+        'individual_ocr': individual_ocr,
+        'dynamic_data': dynamic_data,
+        'candidates': candidates,
+        'sources': sources,
+        'cnp_valid': cnp_valid,
+        'mrz_data': mrz,
+        'mrz_raw': mrz_raw,
+        'mrz_expiry_valid': mrz_valid,
+        'warnings': warnings,
+        'rois': rois,
+        'face': face,
+        'text_detection': visualize_text_regions(
+            image,
+            regions
+        )
+    }

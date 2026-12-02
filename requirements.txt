@@ -1,7 +1,9 @@
 opencv-python>=4.10,<5
-numpy
+numpy>=1.24,<3
+pytesseract>=0.3.10,<0.4
+Pillow>=10
 matplotlib
-pytesseract
 python-docx
+docxtpl>=0.16,<1
 PyMuPDF>=1.24.2
-streamlit
+streamlit>=1.30,<2
